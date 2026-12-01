@@ -105,7 +105,11 @@
   }
 
   function renderUserbox() {
-    if (!state.profile) return ($user.innerHTML = "");
+    if (!state.profile) {
+      $user.innerHTML = state.session ? `<button class="ghost" id="signout">Sign out</button>` : "";
+      on("#signout", "click", async () => { await sb.auth.signOut(); location.hash = "#/"; });
+      return;
+    }
     $user.innerHTML = `<span>${h(state.profile.name)} · <span class="pill ${isTeacher() ? "" : "good"}">${isTeacher() ? "Teacher" : "Student"}</span></span>
       <button class="ghost" id="signout">Sign out</button>`;
     on("#signout", "click", async () => { await sb.auth.signOut(); location.hash = "#/"; });
@@ -755,7 +759,10 @@
     renderUserbox();
     if (!state.session) return renderAuth();
     if (!state.profile) {
-      $app.innerHTML = `<div class="card auth-box"><h1>Almost there</h1><p class="muted">Your profile wasn't found. Make sure schema.sql has been run in Supabase, then sign out and sign up again.</p></div>`;
+      $app.innerHTML = `<div class="card auth-box"><h1>Almost there</h1><p class="muted">Your profile wasn't found. Make sure schema.sql has been run in Supabase, then tap Refresh.</p>
+        <div class="row"><button class="primary" id="retry">Refresh</button><button id="so2">Sign out</button></div></div>`;
+      on("#retry", "click", async () => { await loadProfile(); route(); });
+      on("#so2", "click", async () => { await sb.auth.signOut(); location.hash = "#/"; });
       return;
     }
     const [page, id, sub] = location.hash.replace(/^#\/?/, "").split("/");
