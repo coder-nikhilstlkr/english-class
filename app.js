@@ -198,7 +198,7 @@
   async function renderClass(id, tab = "lessons") {
     const cls = await q(sb.from("classes").select("*").eq("id", id).single());
     const [lessons, tests] = await Promise.all([
-      q(sb.from("lessons").select("id,title,items,position,created_at").eq("class_id", id).order("position").order("created_at")),
+      q(sb.from("lessons").select("id,title,items,position,created_at,practice").eq("class_id", id).order("position").order("created_at")),
       q(sb.from("tests").select("id,title,published,questions,created_at").eq("class_id", id).order("created_at")),
     ]);
     const testIds = tests.map((t) => t.id);
@@ -222,7 +222,7 @@
       body.innerHTML = `${isTeacher() ? `<div class="row" style="margin-bottom:12px"><button class="primary" id="newlesson">New lesson</button>
           ${lessons.length ? "" : `<button id="starter">Add starter Lesson 1 + Test 1</button>`}</div>` : ""}
         ${lessons.length ? lessons.map((l, i) => `<a class="card spread" href="#/lesson/${l.id}" style="color:inherit;text-decoration:none">
-            <div><h3>${h(l.title)}</h3><div class="muted small">${(l.items || []).length} phrases</div></div><span class="muted">Lesson ${i + 1} →</span></a>`).join("")
+            <div><h3>${h(l.title)}</h3><div class="muted small">${(l.items || []).length} phrases ${l.practice ? `<span class="pill good">🧮 Practice sheet</span>` : ""}</div></div><span class="muted">Lesson ${i + 1} →</span></a>`).join("")
           : `<div class="card empty"><p>${isTeacher() ? "No lessons yet. Write one, or add the ready-made Lesson 1." : "Your teacher hasn't added lessons yet."}</p></div>`}`;
       on("#newlesson", "click", async () => {
         const l = await q(sb.from("lessons").insert({ class_id: id, title: `Lesson ${lessons.length + 1}`, items: [{ marathi: "", english: "", note: "" }], position: lessons.length }).select().single());
@@ -260,6 +260,10 @@
 
     if (tab === "students") {
       const members = await q(sb.from("class_members").select("student_id, joined_at, profiles(name)").eq("class_id", id));
+      const practiceLessons = lessons.filter((l) => l.practice);
+      const pprog = practiceLessons.length
+        ? await q(sb.from("practice_progress").select("lesson_id,student_id,done,total,updated_at").in("lesson_id", practiceLessons.map((l) => l.id)))
+        : [];
       body.innerHTML = members.length ? members.map((m) => {
         const theirs = attempts.filter((a) => a.student_id === m.student_id);
         const avg = theirs.length ? Math.round(theirs.reduce((s, a) => s + pct(a.score, a.total), 0) / theirs.length) : null;
@@ -270,6 +274,10 @@
             const t = tests.find((x) => x.id === a.test_id);
             const p = pct(a.score, a.total);
             return `<div class="answer-row small"><span>${h(t?.title)}</span><span class="muted">${fmtDate(a.created_at)}</span><span class="pill ${p >= 70 ? "good" : "bad"}">${a.score}/${a.total} · ${p}%</span></div>`;
+          }).join("")}</div>` : ""}
+          ${pprog.some((x) => x.student_id === m.student_id) ? `<div style="margin-top:6px">${pprog.filter((x) => x.student_id === m.student_id).map((x) => {
+            const l = practiceLessons.find((y) => y.id === x.lesson_id);
+            return `<div class="answer-row small"><a href="#/practice/${x.lesson_id}">🧮 ${h(l?.title)}</a><span class="muted">${fmtDate(x.updated_at)}</span><span class="pill ${x.done === x.total ? "good" : "gray"}">${x.done}/${x.total} tasks</span></div>`;
           }).join("")}</div>` : ""}</div>`;
       }).join("") : `<div class="card empty"><p>No students yet. Share the class code <b>${h(cls.code)}</b>. She signs up as a Student, then taps "Join a class".</p></div>`;
       on("[data-remove]", "click", async (e) => {
@@ -288,6 +296,9 @@
     $app.innerHTML = `<a class="crumb" href="#/class/${l.class_id}">← Back to class</a>
       <div class="spread"><h1>${h(l.title)}</h1>${isTeacher() ? `<a class="btn" href="#/lesson/${id}/edit">Edit lesson</a>` : ""}</div>
       ${l.intro ? `<p class="muted">${h(l.intro)}</p>` : ""}
+      ${l.practice ? `<div class="card spread" style="border-color:#217346">
+          <div><h3>🧮 Practice in the Excel sheet</h3><div class="small muted">${(l.practice.tasks || []).length} tasks · ticks ✅ by itself when you get it right</div></div>
+          <a class="btn primary" href="#/practice/${id}" style="background:#217346;border-color:#217346">${isTeacher() ? "Open / watch student" : "Start practice"}</a></div>` : ""}
       <div class="card">
         <div class="spread small muted" style="margin-bottom:6px"><span>Marathi</span><span>English</span><span></span></div>
         ${items.length ? items.map((it, i) => `<div class="phrase">
@@ -352,8 +363,13 @@
             <div style="margin-top:8px"><label>Tip (optional)</label><input class="i-note" value="${h(it.note)}" placeholder="e.g. common mistake to avoid" /></div>
           </div>`).join("")}</div>
         <div class="row"><button id="additem">+ Add phrase</button></div>
+        <details class="card" style="margin-top:16px" ${l.practice ? "open" : ""}><summary><b>🧮 Excel practice sheet (advanced)</b></summary>
+          <p class="small muted">Tasks and the starting sheet as JSON. Leave empty for no practice sheet. Tip: open the practice page and use "Save as starting sheet" to set the sheet visually.</p>
+          <textarea id="lpractice" style="min-height:200px;font-family:ui-monospace,monospace;font-size:12px">${h(l.practice ? JSON.stringify(l.practice, null, 1) : "")}</textarea></details>
         <div class="row" style="margin-top:20px"><button class="primary" id="save">Save lesson</button>
           <button class="danger" id="dellesson">Delete lesson</button></div>`;
+      $("#lpractice").addEventListener("input", (e) => { l._pj = e.target.value; });
+      if (l._pj != null) $("#lpractice").value = l._pj;
       on("#additem", "click", () => { collect(); items.push({ marathi: "", english: "", note: "" }); draw(); });
       on("[data-del]", "click", (e) => { collect(); items.splice(+e.currentTarget.dataset.del, 1); draw(); });
       on("[data-up]", "click", (e) => { collect(); const i = +e.currentTarget.dataset.up; [items[i - 1], items[i]] = [items[i], items[i - 1]]; draw(); });
@@ -363,7 +379,11 @@
         l.title = $("#ltitle").value.trim() || "Untitled lesson";
         l.intro = $("#lintro").value.trim();
         const clean = items.filter((x) => x.marathi.trim() || x.english.trim());
-        await q(sb.from("lessons").update({ title: l.title, intro: l.intro, items: clean }).eq("id", l.id));
+        let practice = null;
+        const pj = $("#lpractice").value.trim();
+        if (pj) { try { practice = JSON.parse(pj); } catch (_) { return toast("The practice JSON has a mistake. Fix it or clear the box.", true); } }
+        l.practice = practice;
+        await q(sb.from("lessons").update({ title: l.title, intro: l.intro, items: clean, practice }).eq("id", l.id));
         toast("Lesson saved");
         location.hash = `#/lesson/${l.id}`;
       });
@@ -753,9 +773,133 @@
     drawStudentStage();
   }
 
+
+  /* ───────────── Excel practice ───────────── */
+  async function renderPractice(lessonId) {
+    const l = await q(sb.from("lessons").select("id,title,class_id,practice").eq("id", lessonId).single());
+    const pr = l.practice;
+    if (!pr) {
+      $app.innerHTML = `<a class="crumb" href="#/lesson/${lessonId}">← Back to lesson</a><div class="card empty"><p>This lesson has no practice sheet.</p></div>`;
+      return;
+    }
+    const tasks = pr.tasks || [];
+    const starter = pr.starter || { rows: 15, cols: 6, cells: {} };
+    const me = state.profile;
+    $("main").classList.add("wide");
+
+    $app.innerHTML = `<a class="crumb" href="#/lesson/${lessonId}">← Back to lesson</a>
+      <div class="spread"><h1>🧮 ${h(l.title)}</h1>
+        ${isTeacher() ? `<div class="row"><label for="viewas" class="small muted" style="margin:0">Showing</label>
+          <select id="viewas" style="width:auto;max-width:260px"><option value="me">My sheet (try it yourself)</option></select></div>` : ""}</div>
+      <div class="practice">
+        <div><div id="sheet"></div><div class="row" style="margin-top:10px" id="sheetbtns"></div>
+          <p class="small muted">Tips: type in a cell and press Enter · double-click a cell to change it · Ctrl+Z undo · drag the small green square to copy a formula · right-click a row number to insert a row.</p></div>
+        <div class="card tasks"><div class="spread"><h3 style="margin:0">Tasks</h3><span id="pcount" class="small muted"></span></div>
+          <div class="progress"><div id="pbar" style="width:0"></div></div><div id="tasklist"></div></div>
+      </div>`;
+
+    let celebrated = false;
+    function drawTasks(data, allowCelebrate) {
+      const results = tasks.map((t) => { try { return SheetKit.checkTask(data, t); } catch (_) { return false; } });
+      const done = results.filter(Boolean).length;
+      $("#pcount").textContent = `${done} / ${tasks.length} done`;
+      $("#pbar").style.width = pct(done, tasks.length) + "%";
+      $("#tasklist").innerHTML = tasks.map((t, i) => `<div class="task ${results[i] ? "done" : ""}"><div class="tick">${results[i] ? "✅" : "⬜"}</div>
+          <div><div class="en">${i + 1}. ${h(t.en)}</div>${t.mr ? `<div class="mr">${h(t.mr)}</div>` : ""}${t.hint ? `<div class="small muted">💡 ${h(t.hint)}</div>` : ""}</div></div>`).join("")
+        + (tasks.length && done === tasks.length ? `<div class="feedback good" style="margin-top:10px">🎉 All tasks done! शाब्बास!</div>` : "");
+      if (allowCelebrate && tasks.length && done === tasks.length && !celebrated) { celebrated = true; toast("🎉 All tasks done!"); }
+      if (done < tasks.length) celebrated = false;
+      return done;
+    }
+
+    const channel = sb.channel(`practice-${lessonId}`, { config: { broadcast: { self: false } } });
+    live = { channel };
+    const handlers = { sheet: () => {}, ping: () => {} };
+    channel.on("broadcast", { event: "sheet" }, ({ payload }) => handlers.sheet(payload));
+    channel.on("broadcast", { event: "ping" }, ({ payload }) => handlers.ping(payload));
+    const send = (event, payload) => channel.send({ type: "broadcast", event, payload });
+
+    if (!isTeacher()) {
+      const { data: prog } = await sb.from("practice_progress").select("*").eq("lesson_id", lessonId).eq("student_id", me.id).maybeSingle();
+      const initial = prog?.sheet?.cells ? prog.sheet : starter;
+      let saveTimer;
+      const save = (data, done) => {
+        clearTimeout(saveTimer);
+        saveTimer = setTimeout(async () => {
+          const { error } = await sb.from("practice_progress").upsert({ lesson_id: lessonId, student_id: me.id, sheet: data, done, total: tasks.length, updated_at: new Date().toISOString() });
+          if (error) toast("Couldn't save your work: " + error.message, true);
+        }, 700);
+      };
+      const onChange = (data) => {
+        const done = drawTasks(data, true);
+        save(data, done);
+        send("sheet", { userId: me.id, sheet: data, done });
+      };
+      const sheet = new MiniSheet($("#sheet"), { data: initial, onChange, onMessage: (m) => toast(m) });
+      celebrated = drawTasks(sheet.getData()) === tasks.length;
+      $("#sheetbtns").innerHTML = `<button id="reset">Start over</button><span class="small muted">Your work saves by itself.</span>`;
+      on("#reset", "click", () => {
+        if (!confirm("Clear your sheet and start this practice again?")) return;
+        sheet.setData(starter);
+        onChange(sheet.getData());
+      });
+      handlers.ping = () => send("sheet", { userId: me.id, sheet: sheet.getData() });
+      channel.subscribe();
+      return;
+    }
+
+    // ── teacher
+    const [members, progress] = await Promise.all([
+      q(sb.from("class_members").select("student_id, profiles(name)").eq("class_id", l.class_id)),
+      q(sb.from("practice_progress").select("*").eq("lesson_id", lessonId)),
+    ]);
+    const sel = $("#viewas");
+    members.forEach((m) => {
+      const p = progress.find((x) => x.student_id === m.student_id);
+      sel.insertAdjacentHTML("beforeend", `<option value="${m.student_id}">${h(m.profiles?.name || "Student")}${p ? ` — ${p.done}/${p.total}` : " — not started"}</option>`);
+    });
+    let mine = starter, current = "me", sheet = null;
+
+    function show(who) {
+      current = who;
+      if (who === "me") {
+        sheet = new MiniSheet($("#sheet"), { data: mine, onChange: (d) => { mine = d; drawTasks(d); }, onMessage: (m) => toast(m) });
+        drawTasks(sheet.getData());
+        $("#sheetbtns").innerHTML = `<button id="savestarter">Save as starting sheet for students</button><button id="resetmine">Reset to starting sheet</button>`;
+        on("#savestarter", "click", async () => {
+          if (!confirm("Students who haven't started will begin with this sheet. Students who already started keep their own work. Continue?")) return;
+          await q(sb.from("lessons").update({ practice: { ...pr, starter: mine } }).eq("id", lessonId));
+          pr.starter = mine;
+          toast("Starting sheet saved");
+        });
+        on("#resetmine", "click", () => { mine = pr.starter || starter; show("me"); });
+      } else {
+        const p = progress.find((x) => x.student_id === who);
+        sheet = new MiniSheet($("#sheet"), { data: p?.sheet?.cells ? p.sheet : starter, readOnly: true });
+        drawTasks(sheet.getData());
+        $("#sheetbtns").innerHTML = `<span class="small muted" id="livestate">${p ? `Last saved ${fmtDate(p.updated_at)}. Waiting for live updates…` : "She hasn't started yet. Her sheet will appear here live when she does."}</span>`;
+        send("ping", {});
+      }
+    }
+    handlers.sheet = (payload) => {
+      const p = progress.find((x) => x.student_id === payload.userId);
+      if (p) p.sheet = payload.sheet; else progress.push({ student_id: payload.userId, sheet: payload.sheet, updated_at: new Date().toISOString() });
+      if (payload.userId !== current || !sheet) return;
+      sheet.setData(payload.sheet);
+      drawTasks(payload.sheet);
+      const ls = $("#livestate");
+      if (ls) ls.innerHTML = `<span class="live-pill">● LIVE</span> Updating as she works`;
+    };
+    sel.addEventListener("change", () => show(sel.value));
+    channel.subscribe((status) => { if (status === "SUBSCRIBED" && current !== "me") send("ping", {}); });
+    // open a student's sheet straight away if there's exactly one
+    if (members.length === 1) { sel.value = members[0].student_id; show(sel.value); } else show("me");
+  }
+
   /* ───────────── router ───────────── */
   async function route() {
     stopLive();
+    $("main").classList.remove("wide");
     renderUserbox();
     if (!state.session) return renderAuth();
     if (!state.profile) {
@@ -774,6 +918,7 @@
       if (page === "test" && id) return await renderTestTake(id);
       if (page === "results" && id && isTeacher()) return await renderResults(id);
       if (page === "live" && id) return await renderLive(id);
+      if (page === "practice" && id) return await renderPractice(id);
       return await renderHome();
     } catch (e) {
       console.error(e);
