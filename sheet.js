@@ -109,9 +109,30 @@
     const s = String(raw).trim();
     if (s === "") return null;
     if (/^-?[\d,]*\.?\d+$/.test(s) && /\d/.test(s)) { const n = Number(s.replace(/,/g, "")); if (!isNaN(n)) return n; }
+    if (/^-?\d+(\.\d+)?%$/.test(s)) return Number(s.slice(0, -1)) / 100;
     if (/^(true|false)$/i.test(s)) return /^true$/i.test(s);
     return String(raw);
   }
+
+  // criteria like ">100", "Pune", "<>Done", 50 for COUNTIF / SUMIF
+  function makeCrit(c) {
+    if (typeof c === "number") return (v) => typeof v === "number" && v === c;
+    const s = String(c ?? "");
+    const m = /^(<=|>=|<>|<|>|=)?([\s\S]*)$/.exec(s);
+    const op = m[1] || "=", rhs = m[2];
+    const num = rhs.trim() !== "" && !isNaN(Number(rhs)) ? Number(rhs) : null;
+    const cmp = (a, b) => ({ "=": a === b, "<>": a !== b, "<": a < b, ">": a > b, "<=": a <= b, ">=": a >= b }[op]);
+    return (v) => {
+      if (isErr(v)) return false;
+      if (num !== null) {
+        if (typeof v === "number") return cmp(v, num);
+        if (op === "<>") return true;
+        return false;
+      }
+      return cmp(String(v ?? "").toLowerCase(), rhs.toLowerCase());
+    };
+  }
+  const sameKey = (a, b) => (typeof a === "number" || typeof b === "number" ? Number(a) === Number(b) && a !== null && b !== null && a !== "" && b !== "" : String(a ?? "").toLowerCase() === String(b ?? "").toLowerCase());
 
   function toNum(v) {
     if (isErr(v)) throw v;
@@ -185,9 +206,54 @@
       }
       return out;
     }
+    grid(node) {
+      if (node.k !== "rng") { const v = this.scalar(node); return { rows: 1, cols: 1, at: () => v }; }
+      return { rows: node.r2 - node.r1 + 1, cols: node.c2 - node.c1 + 1, at: (i, j) => this.value(addr(node.r1 + i, node.c1 + j)) };
+    }
+    flat(node) { const g = this.grid(node); const out = []; for (let i = 0; i < g.rows; i++) for (let j = 0; j < g.cols; j++) out.push(g.at(i, j)); return out; }
+    str(node) { return toStr(this.scalar(node)); }
     fn(n) {
       const A = n.args;
       switch (n.name) {
+        case "COUNTIF": { const crit = makeCrit(this.scalar(A[1])); return this.flat(A[0]).filter(crit).length; }
+        case "SUMIF": case "AVERAGEIF": {
+          const crit = makeCrit(this.scalar(A[1]));
+          const keys = this.flat(A[0]), vals = A[2] ? this.flat(A[2]) : keys;
+          const xs = keys.map((k, i) => (crit(k) && typeof vals[i] === "number" ? vals[i] : null)).filter((x) => x !== null);
+          if (n.name === "SUMIF") return xs.reduce((a, b) => a + b, 0);
+          if (!xs.length) throw new Err("#DIV/0!");
+          return xs.reduce((a, b) => a + b, 0) / xs.length;
+        }
+        case "VLOOKUP": {
+          const key = this.scalar(A[0]); if (isErr(key)) throw key;
+          const g = this.grid(A[1]);
+          const col = Math.floor(toNum(this.scalar(A[2])));
+          if (col < 1 || col > g.cols) throw new Err("#REF!");
+          const approx = A[3] ? truthy(this.scalar(A[3])) : true;
+          let hit = -1;
+          for (let i = 0; i < g.rows; i++) {
+            const k = g.at(i, 0);
+            if (sameKey(k, key)) { hit = i; break; }
+            if (approx && typeof k === "number" && typeof key === "number" && k <= key) hit = i;
+          }
+          if (hit < 0) throw new Err("#N/A");
+          const v = g.at(hit, col - 1); if (isErr(v)) throw v; return v ?? 0;
+        }
+        case "XLOOKUP": {
+          const key = this.scalar(A[0]); if (isErr(key)) throw key;
+          const look = this.flat(A[1]), ret = this.flat(A[2]);
+          const i = look.findIndex((k) => sameKey(k, key));
+          if (i < 0) { if (A[3]) return this.scalar(A[3]); throw new Err("#N/A"); }
+          const v = ret[i]; if (isErr(v)) throw v; return v ?? 0;
+        }
+        case "UPPER": return this.str(A[0]).toUpperCase();
+        case "LOWER": return this.str(A[0]).toLowerCase();
+        case "PROPER": return this.str(A[0]).toLowerCase().replace(/(^|[^a-z])([a-z])/g, (m, a, b) => a + b.toUpperCase());
+        case "TRIM": return this.str(A[0]).replace(/\s+/g, " ").trim();
+        case "LEN": return this.str(A[0]).length;
+        case "LEFT": return this.str(A[0]).slice(0, A[1] ? toNum(this.scalar(A[1])) : 1);
+        case "RIGHT": { const t = this.str(A[0]); const k = A[1] ? toNum(this.scalar(A[1])) : 1; return k ? t.slice(-k) : ""; }
+        case "CONCAT": return A.map((a) => this.flat(a).map(toStr).join("")).join("");
         case "SUM": return this.nums(A).reduce((s, x) => s + x, 0);
         case "AVERAGE": { const xs = this.nums(A); if (!xs.length) throw new Err("#DIV/0!"); return xs.reduce((s, x) => s + x, 0) / xs.length; }
         case "MIN": { const xs = this.nums(A); return xs.length ? Math.min(...xs) : 0; }
@@ -226,9 +292,40 @@
     if (typeof v === "boolean") return v ? "TRUE" : "FALSE";
     if (typeof v === "number") {
       if (cell && cell.cur) return "₹" + v.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+      if (cell && cell.pc) return String(Math.round(v * 10000) / 100) + "%";
       return String(Math.round(v * 1e9) / 1e9);
     }
     return String(v);
+  }
+
+  /* ───────────── sort / filter helpers ───────────── */
+  function currentRegion(data, r, c) {
+    const filled = (rr, cc) => rr >= 0 && cc >= 0 && rr < data.rows && cc < data.cols && data.cells[addr(rr, cc)]?.v != null && data.cells[addr(rr, cc)].v !== "";
+    let r1 = r, r2 = r, c1 = c, c2 = c, grew = true;
+    while (grew) {
+      grew = false;
+      const rowHas = (rr) => { for (let cc = c1 - 1; cc <= c2 + 1; cc++) if (filled(rr, cc)) return true; return false; };
+      const colHas = (cc) => { for (let rr = r1 - 1; rr <= r2 + 1; rr++) if (filled(rr, cc)) return true; return false; };
+      if (r1 > 0 && rowHas(r1 - 1)) { r1--; grew = true; }
+      if (r2 < data.rows - 1 && rowHas(r2 + 1)) { r2++; grew = true; }
+      if (c1 > 0 && colHas(c1 - 1)) { c1--; grew = true; }
+      if (c2 < data.cols - 1 && colHas(c2 + 1)) { c2++; grew = true; }
+    }
+    return { r1, r2, c1, c2 };
+  }
+  function hiddenRows(data, eng) {
+    const hidden = new Set();
+    const f = data.filter;
+    if (!f || !f.by) return hidden;
+    eng = eng || new Engine(data);
+    for (let r = f.r1 + 1; r <= f.r2; r++) {
+      for (const [col, allowed] of Object.entries(f.by)) {
+        const a = addr(r, +col);
+        const shown = display(eng.value(a), data.cells[a]);
+        if (!allowed.includes(shown)) { hidden.add(r); break; }
+      }
+    }
+    return hidden;
   }
 
   /* ───────────── task checking ───────────── */
@@ -236,6 +333,16 @@
   function checkTask(data, task) {
     if (Array.isArray(task.all)) return task.all.length > 0 && task.all.every((t) => checkTask(data, t));
     const eng = new Engine(data);
+    if (task.filterExists && !data.filter) return false;
+    if (task.filterExists && !task.cells && !task.hidden && !task.visible) return true;
+    if (task.filterOn && !(data.filter && data.filter.by && Object.keys(data.filter.by).length)) return false;
+    if (task.hidden || task.visible) {
+      const hid = hiddenRows(data, eng);
+      if (task.hidden && !expandRange(task.hidden).every((a) => hid.has(parseAddr(a).r))) return false;
+      if (task.visible && !expandRange(task.visible).every((a) => !hid.has(parseAddr(a).r))) return false;
+      if (!task.cells) return true;
+    }
+    if (task.filterOn && !task.cells) return true;
     const cells = expandRange(task.cells || "");
     if (!cells.length) return false;
     return cells.every((a, i) => {
@@ -250,6 +357,7 @@
         if (typeof v !== "number" || !wants.some((w) => Math.abs(v - w) < 1e-6)) return false;
       }
       if (task.formula && !raw.startsWith("=")) return false;
+      if (task.shows != null && normText(display(eng.value(a), cell)) !== normText(pick(task.shows))) return false;
       if (task.has != null) {
         const f = raw.toUpperCase().replace(/\s+/g, "");
         const list = Array.isArray(task.has) ? task.has : [task.has];
@@ -260,6 +368,7 @@
       if (task.fill && !cell.f) return false;
       if (task.border && !cell.bd) return false;
       if (task.currency && !cell.cur) return false;
+      if (task.percent && !cell.pc) return false;
       if (task.center && cell.al !== "center") return false;
       if (task.merged && !((cell.mg || 1) >= task.merged)) return false;
       return true;
@@ -305,9 +414,13 @@
             <span class="ms-palette" hidden>${FILLS.map(([c, n]) => `<button data-fill="${c}" title="${n}" style="background:${c || "#fff"}">${c ? "" : "✕"}</button>`).join("")}</span></span>
           <button data-act="borders" title="All Borders">▦ Borders</button>
           <button data-act="currency" title="Currency ₹ (Ctrl+1)">₹ Currency</button>
+          <button data-act="percent" title="Percent Style">% Percent</button>
           <button data-act="center" title="Center">≡ Center</button>
           <button data-act="merge" title="Merge & Center">⇔ Merge &amp; Center</button>
           <button data-act="autosum" title="AutoSum">Σ AutoSum</button>
+          <button data-act="sortasc" title="Sort A to Z (smallest to largest)">↑ Sort A→Z</button>
+          <button data-act="sortdesc" title="Sort Z to A (largest to smallest)">↓ Sort Z→A</button>
+          <button data-act="filter" title="Filter">▼ Filter</button>
           <button data-act="insertrow" title="Insert row above">＋ Insert row</button>
           <button data-act="undo" title="Undo (Ctrl+Z)">↶ Undo</button>
         </div>`}
@@ -338,12 +451,16 @@
 
     render() {
       const eng = new Engine(this.data);
+      const hid = hiddenRows(this.data, eng);
+      const flt = this.data.filter;
       const b = this.bounds();
       const covered = this.coveredMap();
       const fill = this.fillPreview;
       let html = `<thead><tr><th class="ms-corner"></th>${Array.from({ length: this.data.cols }, (_, c) => `<th class="${c >= b.c1 && c <= b.c2 ? "hl" : ""}">${colName(c)}</th>`).join("")}</tr></thead><tbody>`;
       for (let r = 0; r < this.data.rows; r++) {
-        html += `<tr><th class="ms-rowh ${r >= b.r1 && r <= b.r2 ? "hl" : ""}" data-row="${r}">${r + 1}</th>`;
+        if (hid.has(r)) continue;
+        const fRow = flt && hid.size && r > flt.r1 && r <= flt.r2;
+        html += `<tr><th class="ms-rowh ${r >= b.r1 && r <= b.r2 ? "hl" : ""} ${fRow ? "frow" : ""}" data-row="${r}">${r + 1}</th>`;
         for (let c = 0; c < this.data.cols; c++) {
           const a = addr(r, c);
           if (covered.has(a)) continue;
@@ -361,7 +478,8 @@
           if (this.editing && this.editing.r === r && this.editing.c === c) inner = `<input class="ms-edit" value="${esc(this.editing.text)}" />`;
           else inner = `<span>${esc(display(v, cell))}</span>`;
           const handle = !this.readOnly && !this.editing && r === b.r2 && c + span - 1 >= b.c2 && c <= b.c2 ? `<i class="ms-handle" title="Fill handle — drag to copy"></i>` : "";
-          html += `<td class="${cls}" style="${style}" data-a="${a}" data-r="${r}" data-c="${c}" ${span > 1 ? `colspan="${span}"` : ""}>${inner}${handle}</td>`;
+          const fbtn = flt && r === flt.r1 && c >= flt.c1 && c <= flt.c2 ? `<b class="ms-fbtn ${flt.by && flt.by[c] ? "on" : ""}" data-fcol="${c}" title="Filter this column">${flt.by && flt.by[c] ? "⏷" : "▾"}</b>` : "";
+          html += `<td class="${cls}${fbtn ? " hasf" : ""}" style="${style}" data-a="${a}" data-r="${r}" data-c="${c}" ${span > 1 ? `colspan="${span}"` : ""}>${inner}${fbtn}${handle}</td>`;
         }
         html += `</tr>`;
       }
@@ -390,6 +508,7 @@
       if (v.startsWith("=")) v = normalizeFormula(v);
       const cell = { ...(this.data.cells[a] || {}) };
       if (v === "") delete cell.v; else cell.v = v;
+      if (/^-?\d+(\.\d+)?%$/.test(v.trim())) cell.pc = true;
       if (Object.keys(cell).length) this.data.cells[a] = cell; else delete this.data.cells[a];
     }
 
@@ -495,6 +614,12 @@
       }
       this.data.cells = cells;
       this.data.rows += del ? 0 : 1;
+      const f = this.data.filter;
+      if (f) {
+        if (f.r1 >= at) f.r1 += del ? -1 : 1;
+        if (f.r2 >= at) f.r2 += del ? -1 : 1;
+        if (f.r2 <= f.r1) delete this.data.filter;
+      }
       this.changed();
     }
 
@@ -519,6 +644,93 @@
       }
       this.sel = { r: target.r1, c: target.c1, r2: target.r2, c2: target.c2 };
       this.changed();
+    }
+
+    sort(desc) {
+      if (this.readOnly) return;
+      let b = this.bounds();
+      const auto = b.r1 === b.r2 && b.c1 === b.c2;
+      if (auto) b = currentRegion(this.data, b.r1, b.c1);
+      const eng = new Engine(this.data);
+      const keyCol = Math.min(Math.max(this.sel.c, b.c1), b.c2);
+      const isText = (r, c) => { const v = eng.value(addr(r, c)); return typeof v === "string" && v !== ""; };
+      let firstRowText = true;
+      for (let c = b.c1; c <= b.c2; c++) if (this.data.cells[addr(b.r1, c)]?.v != null && !isText(b.r1, c)) firstRowText = false;
+      let numBelow = false;
+      for (let r = b.r1 + 1; r <= b.r2; r++) if (typeof eng.value(addr(r, keyCol)) === "number") numBelow = true;
+      // like Excel: guess whether the first row is a heading row
+      const header = firstRowText && (auto || !!this.data.cells[addr(b.r1, keyCol)]?.b || numBelow);
+      const start = header ? b.r1 + 1 : b.r1;
+      if (b.r2 - start < 1) return this.onMessage("Click a cell inside your table first.");
+      const rows = [];
+      for (let r = start; r <= b.r2; r++) {
+        const cells = {};
+        for (let c = b.c1; c <= b.c2; c++) cells[c] = this.data.cells[addr(r, c)];
+        rows.push({ r, key: eng.value(addr(r, keyCol)), cells });
+      }
+      const rank = (v) => (v == null || v === "" ? 2 : typeof v === "number" ? 0 : 1);
+      rows.sort((x, y) => {
+        const rx = rank(x.key), ry = rank(y.key);
+        if (rx !== ry) return rx - ry;
+        if (rx === 2) return 0;
+        let d = rx === 0 ? x.key - y.key : String(x.key).localeCompare(String(y.key), undefined, { sensitivity: "base" });
+        return desc ? -d : d;
+      });
+      this.snapshot();
+      rows.forEach((row, i) => {
+        const nr = start + i;
+        for (let c = b.c1; c <= b.c2; c++) {
+          const src = row.cells[c];
+          const a = addr(nr, c);
+          if (!src) { delete this.data.cells[a]; continue; }
+          const copy = { ...src };
+          if (typeof copy.v === "string" && copy.v.startsWith("=") && nr !== row.r) copy.v = shiftFormula(copy.v, nr - row.r, 0);
+          this.data.cells[a] = copy;
+        }
+      });
+      this.sel = { r: this.sel.r, c: this.sel.c, r2: this.sel.r2, c2: this.sel.c2 };
+      this.changed();
+      this.onMessage(desc ? "Sorted Z → A (largest first)" : "Sorted A → Z (smallest first)");
+      this.$grid.focus({ preventScroll: true });
+    }
+
+    toggleFilter() {
+      if (this.readOnly) return;
+      this.snapshot();
+      if (this.data.filter) { delete this.data.filter; this.changed(); return this.onMessage("Filter removed"); }
+      const b = currentRegion(this.data, this.sel.r, this.sel.c);
+      if (b.r2 <= b.r1) { this.undoStack.pop(); return this.onMessage("Click a cell inside your table first."); }
+      this.data.filter = { r1: b.r1, r2: b.r2, c1: b.c1, c2: b.c2, by: {} };
+      this.changed();
+      this.onMessage("Filter is on. Click ▾ in a heading to choose what to show.");
+    }
+
+    filterMenu(col, x, y) {
+      const f = this.data.filter;
+      const eng = new Engine(this.data);
+      const vals = [];
+      for (let r = f.r1 + 1; r <= f.r2; r++) { const a = addr(r, col); const d = display(eng.value(a), this.data.cells[a]); if (!vals.includes(d)) vals.push(d); }
+      vals.sort((p, q) => p.localeCompare(q, undefined, { numeric: true }));
+      const cur = f.by && f.by[col];
+      const rect = this.el.getBoundingClientRect();
+      this.$menu.style.left = `${x - rect.left}px`;
+      this.$menu.style.top = `${y - rect.top}px`;
+      this.$menu.innerHTML = `<div class="ms-flist"><label class="opt"><input type="checkbox" data-fall ${!cur ? "checked" : ""}/> (Select All)</label>
+        ${vals.map((v) => `<label class="opt"><input type="checkbox" data-fv="${esc(v)}" ${!cur || cur.includes(v) ? "checked" : ""}/> ${v === "" ? "(Blanks)" : esc(v)}</label>`).join("")}</div>
+        <div class="row" style="justify-content:flex-end;padding:4px"><button data-fok class="primary">OK</button></div>`;
+      this.$menu.hidden = false;
+      const boxes = [...this.$menu.querySelectorAll("[data-fv]")];
+      this.$menu.querySelector("[data-fall]").onchange = (e) => boxes.forEach((bx) => (bx.checked = e.target.checked));
+      this.$menu.onclick = null;
+      this.$menu.querySelector("[data-fok]").onclick = () => {
+        const chosen = boxes.filter((bx) => bx.checked).map((bx) => bx.dataset.fv);
+        this.$menu.hidden = true;
+        if (!chosen.length) return this.onMessage("Tick at least one value.");
+        this.snapshot();
+        this.data.filter.by = this.data.filter.by || {};
+        if (chosen.length === vals.length) delete this.data.filter.by[col]; else this.data.filter.by[col] = chosen;
+        this.changed();
+      };
     }
 
     formatDialog() {
@@ -553,6 +765,10 @@
           case "filltoggle": pal.hidden = !pal.hidden; return;
           case "borders": return this.toggle("bd");
           case "currency": return this.toggle("cur");
+          case "percent": return this.toggle("pc");
+          case "sortasc": return this.sort(false);
+          case "sortdesc": return this.sort(true);
+          case "filter": return this.toggleFilter();
           case "center": return this.toggle("al", "center");
           case "merge": return this.merge();
           case "autosum": return this.autosum();
@@ -586,6 +802,12 @@
           };
           document.addEventListener("pointermove", onMove);
           document.addEventListener("pointerup", onUp);
+          return;
+        }
+        if (e.target.classList.contains("ms-fbtn")) {
+          e.preventDefault();
+          e.stopPropagation(); // keep the page-wide "close menu" listener from closing it straight away
+          if (!this.readOnly) this.filterMenu(+e.target.dataset.fcol, e.clientX, e.clientY);
           return;
         }
         const td = e.target.closest("td.ms-c");
@@ -669,6 +891,6 @@
   }
 
   if (typeof window !== "undefined") window.MiniSheet = MiniSheet;
-  if (typeof window !== "undefined") window.SheetKit = { Engine, checkTask, expandRange, shiftFormula, transformRefs, display, parseAddr, addr, colName };
-  if (typeof module !== "undefined") module.exports = { Engine, checkTask, expandRange, shiftFormula, transformRefs, display, parseAddr, addr, colName };
+  if (typeof window !== "undefined") window.SheetKit = { Engine, checkTask, hiddenRows, currentRegion, expandRange, shiftFormula, transformRefs, display, parseAddr, addr, colName };
+  if (typeof module !== "undefined") module.exports = { Engine, checkTask, hiddenRows, currentRegion, MiniSheet, expandRange, shiftFormula, transformRefs, display, parseAddr, addr, colName };
 })();
